@@ -129,7 +129,12 @@ type Item struct {
 	Lines       []Line
 	Region      *Region
 	StartAt     time.Duration
-	Style       *Style
+	// Style holds the first referenced style for backward compatibility.
+	// Styles holds the full ordered list of styles referenced by the element's
+	// style attribute (TTML IDREFS); it is populated only when more than one
+	// style is referenced.
+	Style  *Style
+	Styles []*Style
 }
 
 // String implements the Stringer interface
@@ -819,14 +824,24 @@ type Metadata struct {
 type Region struct {
 	ID          string
 	InlineStyle *StyleAttributes
-	Style       *Style
+	// Style holds the first referenced style for backward compatibility.
+	// Styles holds the full ordered list of styles referenced by the element's
+	// style attribute (TTML IDREFS); it is populated only when more than one
+	// style is referenced.
+	Style  *Style
+	Styles []*Style
 }
 
 // Style represents a subtitle's style
 type Style struct {
 	ID          string
 	InlineStyle *StyleAttributes
-	Style       *Style
+	// Style holds the first referenced (parent) style for backward
+	// compatibility. Styles holds the full ordered list of styles referenced
+	// by this style's style attribute (TTML IDREFS); it is populated only when
+	// more than one style is referenced.
+	Style  *Style
+	Styles []*Style
 }
 
 // Line represents a set of formatted line items
@@ -849,8 +864,160 @@ func (l Line) String() string {
 type LineItem struct {
 	InlineStyle *StyleAttributes
 	StartAt     time.Duration
-	Style       *Style
-	Text        string
+	// Style holds the first referenced style for backward compatibility.
+	// Styles holds the full ordered list of styles referenced by the element's
+	// style attribute (TTML IDREFS); it is populated only when more than one
+	// style is referenced.
+	Style  *Style
+	Styles []*Style
+	Text   string
+}
+
+// styleReferences returns the ordered styles referenced by a Style, Region,
+// Item or LineItem. The ordered list is used when present; otherwise the
+// single backward-compatible Style pointer is returned.
+func styleReferences(style *Style, styles []*Style) []*Style {
+	if len(styles) > 0 {
+		return styles
+	}
+	if style != nil {
+		return []*Style{style}
+	}
+	return nil
+}
+
+// references returns the ordered styles referenced by this style via its style
+// attribute.
+func (s *Style) references() []*Style {
+	if s == nil {
+		return nil
+	}
+	return styleReferences(s.Style, s.Styles)
+}
+
+// references returns the ordered styles referenced by this region via its
+// style attribute.
+func (r *Region) references() []*Style {
+	if r == nil {
+		return nil
+	}
+	return styleReferences(r.Style, r.Styles)
+}
+
+// references returns the ordered styles referenced by this item via its style
+// attribute.
+func (i *Item) references() []*Style {
+	if i == nil {
+		return nil
+	}
+	return styleReferences(i.Style, i.Styles)
+}
+
+// references returns the ordered styles referenced by this line item via its
+// style attribute.
+func (l *LineItem) references() []*Style {
+	if l == nil {
+		return nil
+	}
+	return styleReferences(l.Style, l.Styles)
+}
+
+// EffectiveStyleAttributes resolves the style chain of a Style and returns the
+// merged StyleAttributes, following TTML style resolution rules: referenced
+// styles are merged in reference order (the first reference wins on conflicts),
+// and the style's own inline attributes take precedence over every referenced
+// style. A cyclic reference returns an error instead of recursing forever.
+func (s *Style) EffectiveStyleAttributes() (sa *StyleAttributes, err error) {
+	return s.effectiveStyleAttributes(make(map[string]bool))
+}
+
+// effectiveStyleAttributes performs the actual resolution, tracking the styles
+// currently being expanded to detect cyclic references.
+func (s *Style) effectiveStyleAttributes(visiting map[string]bool) (sa *StyleAttributes, err error) {
+	sa = &StyleAttributes{}
+	if s == nil {
+		return
+	}
+	if visiting[s.ID] {
+		err = fmt.Errorf("astisub: cyclic style reference detected at style %s", s.ID)
+		return
+	}
+	visiting[s.ID] = true
+	defer delete(visiting, s.ID)
+
+	// The style's own inline attributes have priority over every referenced
+	// style, so seed the result with them. StyleAttributes.merge only fills
+	// properties that are still unset, hence values present here are never
+	// overwritten by a referenced style.
+	if s.InlineStyle != nil {
+		sa.merge(s.InlineStyle)
+	}
+	// Referenced styles are evaluated in reference order: the first reference
+	// has the highest priority. Merging them in that order means a property is
+	// taken from the first style specifying it and left untouched afterwards.
+	for _, ref := range s.references() {
+		var refAttrs *StyleAttributes
+		if refAttrs, err = ref.effectiveStyleAttributes(visiting); err != nil {
+			return
+		}
+		sa.merge(refAttrs)
+	}
+	return
+}
+
+// effectiveStyleAttributesOf merges the ordered referenced styles of an element
+// (region, item or line item) with its own inline attributes. Referenced styles
+// are merged in reference order — the first reference has the highest priority
+// — and the element's inline attributes take precedence over all of them.
+// A cyclic reference returns an error instead of recursing forever.
+func effectiveStyleAttributesOf(inline *StyleAttributes, refs []*Style) (sa *StyleAttributes, err error) {
+	sa = &StyleAttributes{}
+	// The element's own inline attributes have the highest priority. Seed the
+	// result with them: StyleAttributes.merge only fills unset properties, so
+	// referenced styles can never override an inline value.
+	if inline != nil {
+		sa.merge(inline)
+	}
+	// Referenced styles are evaluated in reference order; the first reference
+	// has the highest priority. Merging them in that order keeps the first
+	// value seen for every property.
+	visiting := make(map[string]bool)
+	for _, ref := range refs {
+		if ref == nil {
+			continue
+		}
+		if visiting[ref.ID] {
+			err = fmt.Errorf("astisub: cyclic style reference detected at style %s", ref.ID)
+			return
+		}
+		var refAttrs *StyleAttributes
+		if refAttrs, err = ref.effectiveStyleAttributes(visiting); err != nil {
+			return
+		}
+		sa.merge(refAttrs)
+	}
+	return
+}
+
+// EffectiveStyleAttributes returns the effective StyleAttributes of a region:
+// its ordered referenced styles resolved per TTML rules, overridden by its own
+// inline attributes.
+func (r *Region) EffectiveStyleAttributes() (*StyleAttributes, error) {
+	return effectiveStyleAttributesOf(r.InlineStyle, r.references())
+}
+
+// EffectiveStyleAttributes returns the effective StyleAttributes of an item:
+// its ordered referenced styles resolved per TTML rules, overridden by its own
+// inline attributes.
+func (i *Item) EffectiveStyleAttributes() (*StyleAttributes, error) {
+	return effectiveStyleAttributesOf(i.InlineStyle, i.references())
+}
+
+// EffectiveStyleAttributes returns the effective StyleAttributes of a line
+// item: its ordered referenced styles resolved per TTML rules, overridden by
+// its own inline attributes.
+func (l *LineItem) EffectiveStyleAttributes() (*StyleAttributes, error) {
+	return effectiveStyleAttributesOf(l.InlineStyle, l.references())
 }
 
 // Add adds a duration to each time boundaries. As in the time package, duration can be negative.
@@ -1006,15 +1173,33 @@ func (s *Subtitles) Optimize() {
 func (s *Subtitles) removeUnusedRegionsAndStyles() {
 	// Loop through items
 	var usedRegions, usedStyles = make(map[string]bool), make(map[string]bool)
+
+	// markStyle marks a style and, transitively, every style it references, as
+	// used. The visiting set makes sure a cyclic reference cannot loop.
+	var markStyle func(style *Style, visiting map[string]bool)
+	markStyle = func(style *Style, visiting map[string]bool) {
+		if style == nil || visiting[style.ID] {
+			return
+		}
+		visiting[style.ID] = true
+		usedStyles[style.ID] = true
+		for _, ref := range style.references() {
+			markStyle(ref, visiting)
+		}
+	}
+
 	for _, item := range s.Items {
 		// Add region
 		if item.Region != nil {
 			usedRegions[item.Region.ID] = true
+			for _, ref := range item.Region.references() {
+				markStyle(ref, make(map[string]bool))
+			}
 		}
 
-		// Add style
-		if item.Style != nil {
-			usedStyles[item.Style.ID] = true
+		// Add styles
+		for _, ref := range item.references() {
+			markStyle(ref, make(map[string]bool))
 		}
 
 		// Loop through lines
@@ -1022,8 +1207,8 @@ func (s *Subtitles) removeUnusedRegionsAndStyles() {
 			// Loop through line items
 			for _, lineItem := range line.Items {
 				// Add style
-				if lineItem.Style != nil {
-					usedStyles[lineItem.Style.ID] = true
+				for _, ref := range lineItem.references() {
+					markStyle(ref, make(map[string]bool))
 				}
 			}
 		}
@@ -1032,8 +1217,8 @@ func (s *Subtitles) removeUnusedRegionsAndStyles() {
 	// Loop through regions
 	for id, region := range s.Regions {
 		if _, ok := usedRegions[region.ID]; ok {
-			if region.Style != nil {
-				usedStyles[region.Style.ID] = true
+			for _, ref := range region.references() {
+				markStyle(ref, make(map[string]bool))
 			}
 		} else {
 			delete(s.Regions, id)
@@ -1068,11 +1253,13 @@ func (s *Subtitles) RemoveStyling() {
 	for _, i := range s.Items {
 		i.Region = nil
 		i.Style = nil
+		i.Styles = nil
 		i.InlineStyle = nil
 		for idxLine, l := range i.Lines {
 			for idxLineItem := range l.Items {
 				i.Lines[idxLine].Items[idxLineItem].InlineStyle = nil
 				i.Lines[idxLine].Items[idxLineItem].Style = nil
+				i.Lines[idxLine].Items[idxLineItem].Styles = nil
 			}
 		}
 	}

@@ -354,6 +354,89 @@ func (d TTMLInDuration) duration() (o time.Duration) {
 	return
 }
 
+// ttmlStyleIDs parses a TTML style attribute value into an ordered list of
+// style IDs. Per TTML, the style attribute carries an IDREFS expression: one
+// or more whitespace-separated ID references. Empty entries produced by
+// repeated whitespace are ignored, so a single ID and no style at all keep
+// behaving exactly as before.
+func ttmlStyleIDs(v string) []string {
+	ids := strings.Fields(v)
+	if len(ids) == 0 {
+		return nil
+	}
+	return ids
+}
+
+// resolveTTMLStyleRefs resolves an ordered list of style IDs against the
+// parsed style map, returning the corresponding styles in the same order.
+// A missing ID produces an error naming the element requesting it.
+func resolveTTMLStyleRefs(styles map[string]*Style, ids []string, requester string) (o []*Style, err error) {
+	for _, id := range ids {
+		s, ok := styles[id]
+		if !ok {
+			err = fmt.Errorf("astisub: Style %s requested by %s doesn't exist", id, requester)
+			return
+		}
+		o = append(o, s)
+	}
+	return
+}
+
+// assignTTMLStyleRefs stores resolved references on an element. The first
+// reference goes to the backward-compatible single Style pointer; the full
+// ordered list is kept in Styles only when more than one style is referenced.
+func assignTTMLStyleRefs(primary **Style, ordered *[]*Style, refs []*Style) {
+	if len(refs) == 0 {
+		return
+	}
+	*primary = refs[0]
+	if len(refs) > 1 {
+		*ordered = refs
+	}
+}
+
+// validateTTMLStyleGraph walks every style reference chain and returns an
+// error on the first cyclic reference, so style resolution can never recurse
+// forever. A style may still reference the same other style more than once:
+// that is resolved deterministically by the ordered merge and is not rejected
+// here.
+func validateTTMLStyleGraph(styles map[string]*Style) (err error) {
+	// 0 = unvisited, 1 = currently on the resolution stack, 2 = fully explored
+	var state = make(map[string]int)
+	var visit func(s *Style) error
+	visit = func(s *Style) error {
+		if s == nil {
+			return nil
+		}
+		switch state[s.ID] {
+		case 1:
+			return fmt.Errorf("astisub: cyclic style reference detected at style %s", s.ID)
+		case 2:
+			return nil
+		}
+		state[s.ID] = 1
+		for _, ref := range s.references() {
+			if err = visit(ref); err != nil {
+				return err
+			}
+		}
+		state[s.ID] = 2
+		return nil
+	}
+	// Iterate in a deterministic order for stable error messages.
+	var ids []string
+	for id := range styles {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if err = visit(styles[id]); err != nil {
+			return
+		}
+	}
+	return
+}
+
 // ReadFromTTML parses a .ttml content
 func ReadFromTTML(i io.Reader) (o *Subtitles, err error) {
 	// Init
@@ -369,26 +452,38 @@ func ReadFromTTML(i io.Reader) (o *Subtitles, err error) {
 	// Add metadata
 	o.Metadata = ttml.metadata()
 
-	// Loop through styles
-	var parentStyles = make(map[string]*Style)
+	// Loop through styles. References are kept as raw IDs in a first pass and
+	// resolved once every style has been registered, since a style may refer
+	// to another one declared later in the document.
+	type pendingStyle struct {
+		style *Style
+		ids   []string
+	}
+	var pending []pendingStyle
 	for _, ts := range ttml.Styles {
 		var s = &Style{
 			ID:          ts.ID,
 			InlineStyle: ts.TTMLInStyleAttributes.styleAttributes(),
 		}
 		o.Styles[s.ID] = s
-		if len(ts.Style) > 0 {
-			parentStyles[ts.Style] = s
+		if ids := ttmlStyleIDs(ts.Style); len(ids) > 0 {
+			pending = append(pending, pendingStyle{style: s, ids: ids})
 		}
 	}
 
-	// Take care of parent styles
-	for id, s := range parentStyles {
-		if _, ok := o.Styles[id]; !ok {
-			err = fmt.Errorf("astisub: Style %s requested by style %s doesn't exist", id, s.ID)
+	// Resolve the ordered references of every style.
+	for _, p := range pending {
+		var refs []*Style
+		if refs, err = resolveTTMLStyleRefs(o.Styles, p.ids, "style "+p.style.ID); err != nil {
 			return
 		}
-		s.Style = o.Styles[id]
+		assignTTMLStyleRefs(&p.style.Style, &p.style.Styles, refs)
+	}
+
+	// Fail deterministically on a cyclic style reference instead of recursing
+	// forever when resolving effective attributes.
+	if err = validateTTMLStyleGraph(o.Styles); err != nil {
+		return
 	}
 
 	// Loop through regions
@@ -397,12 +492,12 @@ func ReadFromTTML(i io.Reader) (o *Subtitles, err error) {
 			ID:          tr.ID,
 			InlineStyle: tr.TTMLInStyleAttributes.styleAttributes(),
 		}
-		if len(tr.Style) > 0 {
-			if _, ok := o.Styles[tr.Style]; !ok {
-				err = fmt.Errorf("astisub: Style %s requested by region %s doesn't exist", tr.Style, r.ID)
+		if ids := ttmlStyleIDs(tr.Style); len(ids) > 0 {
+			var refs []*Style
+			if refs, err = resolveTTMLStyleRefs(o.Styles, ids, "region "+r.ID); err != nil {
 				return
 			}
-			r.Style = o.Styles[tr.Style]
+			assignTTMLStyleRefs(&r.Style, &r.Styles, refs)
 		}
 		o.Regions[r.ID] = r
 	}
@@ -457,12 +552,13 @@ func ReadFromTTML(i io.Reader) (o *Subtitles, err error) {
 			}
 
 			// Add style
-			if len(ts.Style) > 0 {
-				if _, ok := o.Styles[ts.Style]; !ok {
-					err = fmt.Errorf("astisub: Style %s requested by subtitle between %s and %s doesn't exist", ts.Style, s.StartAt, s.EndAt)
+			if ids := ttmlStyleIDs(ts.Style); len(ids) > 0 {
+				var refs []*Style
+				if refs, err = resolveTTMLStyleRefs(o.Styles, ids,
+					fmt.Sprintf("subtitle between %s and %s", s.StartAt, s.EndAt)); err != nil {
 					return
 				}
-				s.Style = o.Styles[ts.Style]
+				assignTTMLStyleRefs(&s.Style, &s.Styles, refs)
 			}
 
 			// Remove items identation
@@ -505,12 +601,13 @@ func ReadFromTTML(i io.Reader) (o *Subtitles, err error) {
 					}
 
 					// Add style
-					if len(tt.Style) > 0 {
-						if _, ok := o.Styles[tt.Style]; !ok {
-							err = fmt.Errorf("astisub: Style %s requested by item with text %s doesn't exist", tt.Style, tt.Text)
+					if ids := ttmlStyleIDs(tt.Style); len(ids) > 0 {
+						var refs []*Style
+						if refs, err = resolveTTMLStyleRefs(o.Styles, ids,
+							fmt.Sprintf("item with text %s", tt.Text)); err != nil {
 							return
 						}
-						t.Style = o.Styles[tt.Style]
+						assignTTMLStyleRefs(&t.Style, &t.Styles, refs)
 					}
 
 					// Append items
@@ -677,6 +774,24 @@ func WriteToTTMLWithIndentOption(indent string) WriteToTTMLOption {
 	}
 }
 
+// ttmlStyleRefValue renders the ordered style references of an element as a
+// TTML style attribute value: the referenced IDs joined by single spaces. The
+// ordered list is used when present, otherwise the single backward-compatible
+// Style pointer is emitted, preserving single-ID and no-style documents.
+func ttmlStyleRefValue(primary *Style, ordered []*Style) string {
+	refs := styleReferences(primary, ordered)
+	if len(refs) == 0 {
+		return ""
+	}
+	ids := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		if ref != nil {
+			ids = append(ids, ref.ID)
+		}
+	}
+	return strings.Join(ids, " ")
+}
+
 // WriteToTTML writes subtitles in .ttml format
 func (s Subtitles) WriteToTTML(o io.Writer, opts ...WriteToTTMLOption) (err error) {
 	// Create write options
@@ -720,9 +835,7 @@ func (s Subtitles) WriteToTTML(o io.Writer, opts ...WriteToTTMLOption) (err erro
 			ID:                     s.Regions[id].ID,
 			TTMLOutStyleAttributes: ttmlOutStyleAttributesFromStyleAttributes(s.Regions[id].InlineStyle),
 		}}
-		if s.Regions[id].Style != nil {
-			ttmlRegion.Style = s.Regions[id].Style.ID
-		}
+		ttmlRegion.Style = ttmlStyleRefValue(s.Regions[id].Style, s.Regions[id].Styles)
 		ttml.Regions = append(ttml.Regions, ttmlRegion)
 	}
 
@@ -737,9 +850,7 @@ func (s Subtitles) WriteToTTML(o io.Writer, opts ...WriteToTTMLOption) (err erro
 			ID:                     s.Styles[id].ID,
 			TTMLOutStyleAttributes: ttmlOutStyleAttributesFromStyleAttributes(s.Styles[id].InlineStyle),
 		}}
-		if s.Styles[id].Style != nil {
-			ttmlStyle.Style = s.Styles[id].Style.ID
-		}
+		ttmlStyle.Style = ttmlStyleRefValue(s.Styles[id].Style, s.Styles[id].Styles)
 		ttml.Styles = append(ttml.Styles, ttmlStyle)
 	}
 
@@ -758,9 +869,7 @@ func (s Subtitles) WriteToTTML(o io.Writer, opts ...WriteToTTMLOption) (err erro
 		}
 
 		// Add style
-		if item.Style != nil {
-			ttmlSubtitle.Style = item.Style.ID
-		}
+		ttmlSubtitle.Style = ttmlStyleRefValue(item.Style, item.Styles)
 
 		// Add lines
 		for _, line := range item.Lines {
@@ -774,9 +883,7 @@ func (s Subtitles) WriteToTTML(o io.Writer, opts ...WriteToTTMLOption) (err erro
 				}
 
 				// Add style
-				if lineItem.Style != nil {
-					ttmlItem.Style = lineItem.Style.ID
-				}
+				ttmlItem.Style = ttmlStyleRefValue(lineItem.Style, lineItem.Styles)
 
 				// Add ttml item
 				ttmlSubtitle.Items = append(ttmlSubtitle.Items, ttmlItem)
