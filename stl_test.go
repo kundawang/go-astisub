@@ -2,8 +2,10 @@ package astisub_test
 
 import (
 	"bytes"
+	"fmt"
 	"io/ioutil"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -309,4 +311,84 @@ func TestSTLColorsFromTTML(t *testing.T) {
 		}
 	}
 	assert.True(t, foundGreen, "Item 2 should have a span with green color")
+}
+
+func TestSTLMultiBlockRoundTrip(t *testing.T) {
+	// A subtitle whose text exceeds the 112 byte text field is split across
+	// extension blocks on write and concatenated on read.
+	long := strings.Repeat("This subtitle is longer than one text field. ", 4) // > 112 bytes
+	long = strings.TrimSpace(long)
+	s := astisub.NewSubtitles()
+	s.Metadata = &astisub.Metadata{Framerate: 25, STLDisplayStandardCode: "0"}
+	s.Items = []*astisub.Item{{
+		StartAt: time.Second,
+		EndAt:   2 * time.Second,
+		Lines:   []astisub.Line{{Items: []astisub.LineItem{{Text: long}}}},
+	}}
+
+	// Write
+	w := &bytes.Buffer{}
+	assert.NoError(t, s.WriteToSTL(w))
+	b := w.Bytes()
+
+	// The text spans several TTI blocks, but there is still a single subtitle
+	blocks := (len(b) - 1024) / 128
+	assert.Greater(t, blocks, 1)
+	assert.Equal(t, fmt.Sprintf("%05d", blocks), string(b[238:243]), "GSI total number of TTI blocks")
+	assert.Equal(t, "00001", string(b[243:248]), "GSI total number of subtitles")
+
+	// First block is numbered 0, last block is 0xff
+	assert.Equal(t, byte(0), b[1024+3], "first EBN")
+	assert.Equal(t, byte(0xff), b[1024+(blocks-1)*128+3], "last EBN")
+
+	// Read back and compare
+	s2, err := astisub.ReadFromSTL(bytes.NewReader(b), astisub.STLOptions{})
+	assert.NoError(t, err)
+	assert.Len(t, s2.Items, 1)
+	assert.Equal(t, long, s2.Items[0].Lines[0].Items[0].Text)
+	assert.Equal(t, time.Second, s2.Items[0].StartAt)
+	assert.Equal(t, 2*time.Second, s2.Items[0].EndAt)
+}
+
+func TestSTLMultiBlockDiacritics(t *testing.T) {
+	// The diacritic spelling must survive splitting even when a diacritic would
+	// otherwise straddle the 112 byte boundary.
+	text := strings.Repeat("a", 111) + "éàüö"
+	s := astisub.NewSubtitles()
+	s.Metadata = &astisub.Metadata{Framerate: 25, STLDisplayStandardCode: "0"}
+	s.Items = []*astisub.Item{{
+		StartAt: time.Second,
+		EndAt:   2 * time.Second,
+		Lines:   []astisub.Line{{Items: []astisub.LineItem{{Text: text}}}},
+	}}
+
+	w := &bytes.Buffer{}
+	assert.NoError(t, s.WriteToSTL(w))
+
+	s2, err := astisub.ReadFromSTL(bytes.NewReader(w.Bytes()), astisub.STLOptions{})
+	assert.NoError(t, err)
+	assert.Equal(t, text, s2.Items[0].Lines[0].Items[0].Text)
+}
+
+func TestSTLSingleTTIBlockRegression(t *testing.T) {
+	// A subtitle that fits in one TTI block is still written as a single block
+	// flagged 0xff, with the timing, position and justification in that block.
+	s := astisub.NewSubtitles()
+	s.Metadata = &astisub.Metadata{Framerate: 25, STLDisplayStandardCode: "0"}
+	s.Items = []*astisub.Item{{
+		StartAt: time.Second,
+		EndAt:   2 * time.Second,
+		Lines:   []astisub.Line{{Items: []astisub.LineItem{{Text: "short"}}}},
+	}}
+
+	w := &bytes.Buffer{}
+	assert.NoError(t, s.WriteToSTL(w))
+	assert.Len(t, w.Bytes(), 1024+128)
+	assert.Equal(t, byte(0xff), w.Bytes()[1024+3])
+	assert.Equal(t, "00001", string(w.Bytes()[238:243]))
+	assert.Equal(t, "00001", string(w.Bytes()[243:248]))
+
+	s2, err := astisub.ReadFromSTL(bytes.NewReader(w.Bytes()), astisub.STLOptions{})
+	assert.NoError(t, err)
+	assert.Equal(t, "short", s2.Items[0].Lines[0].Items[0].Text)
 }

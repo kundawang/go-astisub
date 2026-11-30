@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -165,10 +166,34 @@ const (
 	stlTimecodeStatusIntendedForUse    = "1"
 )
 
-// TTI Special Extension Block Number
-const extensionBlockNumberReservedUserData = 0xfe
+// TTI extension block numbers
+const (
+	extensionBlockNumberReservedUserData = 0xfe
+	extensionBlockNumberLast             = 0xff
+	// extensionBlockNumberMax is the highest EBN that can carry subtitle text:
+	// 0x00-0xef are extension blocks, 0xf0-0xfd are reserved, 0xfe is user data
+	// and 0xff marks the last block of a subtitle.
+	extensionBlockNumberMax = 0xef
+)
+
+// STL text field size
+const stlTextSize = stlBlockSizeTTI - 16
 
 const stlLineSeparator = 0x8a
+
+// STL TTI errors
+var (
+	ErrSTLDuplicateExtensionBlockNumber = errors.New("astisub: duplicate extension block number")
+	ErrSTLDuplicateSubtitle             = errors.New("astisub: duplicate subtitle number")
+	ErrSTLInvalidExtensionBlockNumber   = errors.New("astisub: invalid extension block number")
+	ErrSTLInvalidSubtitleNumber         = errors.New("astisub: invalid subtitle number")
+	ErrSTLInvalidTotalNumberOfSubtitles = errors.New("astisub: gsi total number of subtitles does not match the actual number of subtitles")
+	ErrSTLInvalidTotalNumberOfTTIBlocks = errors.New("astisub: gsi total number of tti blocks does not match the actual number of tti blocks")
+	ErrSTLMissingLastExtensionBlock     = errors.New("astisub: missing last extension block")
+	ErrSTLTooManyExtensionBlocks        = errors.New("astisub: too many extension blocks in a subtitle")
+	ErrSTLTooManyTTIBlocks              = errors.New("astisub: too many tti blocks")
+	ErrSTLTruncatedTTIBlock             = errors.New("astisub: truncated tti block")
+)
 
 type STLPosition struct {
 	VerticalPosition int
@@ -237,15 +262,38 @@ func ReadFromSTL(i io.Reader, opts STLOptions) (o *Subtitles, err error) {
 	}
 
 	// Parse Text and Timing Information (TTI) blocks.
+	if err = parseTTIBlocks(i, g, ch, o); err != nil {
+		return nil, fmt.Errorf("astisub: parsing tti blocks failed: %w", err)
+	}
+	return
+}
+
+// stlTTISet is the set of TTI blocks making up a single subtitle
+type stlTTISet struct {
+	blocks         []*ttiBlock
+	lastSeen       bool
+	subtitleNumber int
+}
+
+// parseTTIBlocks reads TTI blocks and groups extension blocks by subtitle number
+func parseTTIBlocks(r io.Reader, g *gsiBlock, ch *stlCharacterHandler, o *Subtitles) (err error) {
+	// Read all TTI blocks
+	var blocks []*ttiBlock
+	var total int
 	for {
 		// Read TTI block
-		if b, err = readNBytes(i, stlBlockSizeTTI); err != nil {
-			if err == io.EOF {
+		var b []byte
+		if b, err = readNBytes(r, stlBlockSizeTTI); err != nil {
+			if errors.Is(err, io.EOF) {
 				err = nil
 				break
 			}
+			if errors.Is(err, io.ErrUnexpectedEOF) {
+				return fmt.Errorf("%w: %v", ErrSTLTruncatedTTIBlock, err)
+			}
 			return
 		}
+		total++
 
 		// Parse TTI block
 		var t = parseTTIBlock(b, g.framerate)
@@ -254,61 +302,149 @@ func ReadFromSTL(i io.Reader, opts STLOptions) (o *Subtitles, err error) {
 		if t.extensionBlockNumber == extensionBlockNumberReservedUserData {
 			continue
 		}
+		blocks = append(blocks, t)
+	}
 
-		justification := parseSTLJustificationCode(t.justificationCode)
-		rows := bytes.Split(t.text, []byte{stlLineSeparator})
+	// Check total number of TTI blocks. The GSI total includes user data blocks.
+	if g.totalNumberOfTTIBlocks > 0 && g.totalNumberOfTTIBlocks != total {
+		return fmt.Errorf("%w: gsi says %d, got %d", ErrSTLInvalidTotalNumberOfTTIBlocks, g.totalNumberOfTTIBlocks, total)
+	}
 
-		position := STLPosition{
-			MaxRows:          g.maximumNumberOfDisplayableRows,
-			Rows:             len(rows),
-			VerticalPosition: t.verticalPosition,
+	// Group blocks by subtitle number. Blocks of a given subtitle must be stored
+	// contiguously, each block number must be unique within the subtitle, and a
+	// subtitle must be terminated by a block numbered 0xff.
+	var current *stlTTISet
+	var sets []*stlTTISet
+	var setsByNumber = make(map[int]*stlTTISet)
+	for _, t := range blocks {
+		// Subtitle number changed: the previous subtitle must have been terminated
+		if current == nil || current.subtitleNumber != t.subtitleNumber {
+			if current != nil && !current.lastSeen {
+				return fmt.Errorf("%w: subtitle %d", ErrSTLMissingLastExtensionBlock, current.subtitleNumber)
+			}
+			if _, ok := setsByNumber[t.subtitleNumber]; ok {
+				// A subtitle number reappearing after another subtitle means two
+				// subtitles share the same number.
+				return fmt.Errorf("%w: %d", ErrSTLDuplicateSubtitle, t.subtitleNumber)
+			}
+			current = &stlTTISet{subtitleNumber: t.subtitleNumber}
+			setsByNumber[t.subtitleNumber] = current
+			sets = append(sets, current)
 		}
 
-		styleAttributes := StyleAttributes{
-			STLJustification: &justification,
-			STLPosition:      &position,
+		// Check extension block number
+		if t.extensionBlockNumber > extensionBlockNumberMax && t.extensionBlockNumber != extensionBlockNumberLast {
+			return fmt.Errorf("%w: subtitle %d, extension block number %d", ErrSTLInvalidExtensionBlockNumber, t.subtitleNumber, t.extensionBlockNumber)
 		}
-		styleAttributes.propagateSTLAttributes()
-
-		// Create item
-		var i = &Item{
-			EndAt:       t.timecodeOut - o.Metadata.STLTimecodeStartOfProgramme,
-			InlineStyle: &styleAttributes,
-			StartAt:     t.timecodeIn - o.Metadata.STLTimecodeStartOfProgramme,
-		}
-
-		// Loop through rows
-		for _, text := range bytes.Split(t.text, []byte{stlLineSeparator}) {
-			if g.displayStandardCode == stlDisplayStandardCodeOpenSubtitling {
-				err = parseOpenSubtitleRow(i, ch, func() styler { return newSTLStyler() }, text)
-				if err != nil {
-					return nil, err
-				}
-			} else {
-				parseTeletextRow(i, ch, func() styler { return newSTLStyler() }, text)
+		for _, b := range current.blocks {
+			if b.extensionBlockNumber == t.extensionBlockNumber {
+				return fmt.Errorf("%w: subtitle %d, extension block number %d", ErrSTLDuplicateExtensionBlockNumber, t.subtitleNumber, t.extensionBlockNumber)
 			}
 		}
 
-		// Append item
-		o.Items = append(o.Items, i)
+		current.blocks = append(current.blocks, t)
+		if t.extensionBlockNumber == extensionBlockNumberLast {
+			current.lastSeen = true
+		}
+	}
+	if current != nil && !current.lastSeen {
+		return fmt.Errorf("%w: subtitle %d", ErrSTLMissingLastExtensionBlock, current.subtitleNumber)
+	}
 
+	// Check total number of subtitles
+	if g.totalNumberOfSubtitles > 0 && g.totalNumberOfSubtitles != len(sets) {
+		return fmt.Errorf("%w: gsi says %d, got %d", ErrSTLInvalidTotalNumberOfSubtitles, g.totalNumberOfSubtitles, len(sets))
+	}
+
+	// Build items
+	for _, set := range sets {
+		// Order the blocks by ascending extension block number so text is
+		// concatenated in the intended order regardless of storage order.
+		sort.SliceStable(set.blocks, func(i, j int) bool {
+			return set.blocks[i].extensionBlockNumber < set.blocks[j].extensionBlockNumber
+		})
+
+		// Parse item
+		var item *Item
+		if item, err = newItemFromSTLTTISet(set, g, ch, o.Metadata.STLTimecodeStartOfProgramme); err != nil {
+			return
+		}
+		o.Items = append(o.Items, item)
 	}
 	return
 }
 
-// readNBytes reads n bytes
+// newItemFromSTLTTISet builds an item from the concatenated TTI blocks of a subtitle
+func newItemFromSTLTTISet(set *stlTTISet, g *gsiBlock, ch *stlCharacterHandler, offset time.Duration) (i *Item, err error) {
+	// Only the first block carries timing, group and position information
+	var first = set.blocks[0]
+
+	// Concatenate the text of the blocks. Each block's text field is padded with
+	// 0x8f, which must be removed before concatenating.
+	var text []byte
+	for _, t := range set.blocks {
+		text = append(text, trimSTLTextPadding(t.text)...)
+	}
+
+	var justification = parseSTLJustificationCode(first.justificationCode)
+	var rows = bytes.Split(text, []byte{stlLineSeparator})
+
+	var position = STLPosition{
+		MaxRows:          g.maximumNumberOfDisplayableRows,
+		Rows:             len(rows),
+		VerticalPosition: first.verticalPosition,
+	}
+
+	var styleAttributes = StyleAttributes{
+		STLJustification: &justification,
+		STLPosition:      &position,
+	}
+	styleAttributes.propagateSTLAttributes()
+
+	// Create item
+	i = &Item{
+		EndAt:       first.timecodeOut - offset,
+		InlineStyle: &styleAttributes,
+		StartAt:     first.timecodeIn - offset,
+	}
+
+	// Loop through rows
+	for _, row := range rows {
+		if g.displayStandardCode == stlDisplayStandardCodeOpenSubtitling {
+			err = parseOpenSubtitleRow(i, ch, func() styler { return newSTLStyler() }, row)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			parseTeletextRow(i, ch, func() styler { return newSTLStyler() }, row)
+		}
+	}
+	return
+}
+
+// trimSTLTextPadding removes the 0x8f padding of a TTI block text field. According
+// to EBU Tech 3264, unused text field bytes are set to 0x8f and the text field of
+// the last block of a subtitle always terminates with 0x8f. 0x8f is not a valid
+// character in any of the supported character code tables, so it only appears as
+// padding. Only trailing padding is removed: a block can be filled exactly to its
+// 112 byte capacity, in which case the next extension block carries the rest.
+func trimSTLTextPadding(b []byte) []byte {
+	var end = len(b)
+	for end > 0 && b[end-1] == 0x8f {
+		end--
+	}
+	return b[:end]
+}
+
+// readNBytes reads exactly n bytes. A short read yields io.ErrUnexpectedEOF so
+// callers can tell an empty stream from a truncated one.
 func readNBytes(i io.Reader, c int) (o []byte, err error) {
 	o = make([]byte, c)
-	var n int
-	if n, err = i.Read(o); err != nil || n != len(o) {
-		if err != nil {
-			if err == io.EOF {
-				return
-			}
-			err = fmt.Errorf("astisub: reading %d bytes failed: %w", c, err)
+	if _, err = io.ReadFull(i, o); err != nil {
+		if err == io.EOF {
 			return
 		}
-		err = fmt.Errorf("astisub: read %d bytes, should have read %d", n, c)
+		err = fmt.Errorf("astisub: reading %d bytes failed: %w", c, err)
 		return
 	}
 	return
@@ -676,7 +812,7 @@ func newTTIBlock(i *Item, idx int, dsc string) (t *ttiBlock) {
 	t = &ttiBlock{
 		commentFlag:          stlCommentFlagTextContainsSubtitleData,
 		cumulativeStatus:     stlCumulativeStatusSubtitleNotPartOfACumulativeSet,
-		extensionBlockNumber: 255,
+		extensionBlockNumber: extensionBlockNumberLast,
 		justificationCode:    stlJustificationCodeFromStyle(i.InlineStyle),
 		subtitleGroupNumber:  0,
 		subtitleNumber:       idx,
@@ -686,6 +822,12 @@ func newTTIBlock(i *Item, idx int, dsc string) (t *ttiBlock) {
 	}
 
 	// Add text
+	t.text = encodeItemTextSTL(i, dsc)
+	return
+}
+
+// encodeItemTextSTL encodes an item's text into STL bytes
+func encodeItemTextSTL(i *Item, dsc string) []byte {
 	var lines []string
 	for _, l := range i.Lines {
 		var lineItems []string
@@ -699,8 +841,91 @@ func newTTIBlock(i *Item, idx int, dsc string) (t *ttiBlock) {
 		}
 		lines = append(lines, lineText)
 	}
-	t.text = encodeTextSTL(strings.Join(lines, string(rune(stlLineSeparator))))
+	return encodeTextSTL(strings.Join(lines, string(rune(stlLineSeparator))))
+}
+
+// newTTIBlocks builds the set of TTI blocks making up an item. A subtitle whose
+// text does not fit in a single 112 byte text field is split across extension
+// blocks, numbered from 0 and terminated by a block whose extension block number
+// is 0xff. Text is only ever split between characters, never between a diacritic
+// and the character it applies to.
+func newTTIBlocks(i *Item, idx int, dsc string) (ts []*ttiBlock, err error) {
+	// Subtitle numbers are 16-bit values
+	if idx < 0 || idx > 0xffff {
+		err = fmt.Errorf("%w: subtitle number %d", ErrSTLInvalidSubtitleNumber, idx)
+		return
+	}
+
+	// Build the first block and split its text
+	var first = newTTIBlock(i, idx, dsc)
+	var chunks = splitSTLText(first.text)
+	// EBN 0x00-0xef number the blocks carrying text, and 0xff marks the last block,
+	// so a subtitle fits in at most 241 blocks.
+	if len(chunks) > extensionBlockNumberMax+2 {
+		err = fmt.Errorf("%w: subtitle %d needs %d blocks, the maximum is %d", ErrSTLTooManyExtensionBlocks, idx, len(chunks), extensionBlockNumberMax+2)
+		return
+	}
+
+	// Build blocks
+	for j, chunk := range chunks {
+		var t *ttiBlock
+		if j == 0 {
+			t = first
+		} else {
+			// Only the first block of a subtitle carries timing, group and position
+			// information, so the extension blocks leave those bytes empty.
+			t = &ttiBlock{
+				commentFlag:         stlCommentFlagTextContainsSubtitleData,
+				cumulativeStatus:    stlCumulativeStatusSubtitleNotPartOfACumulativeSet,
+				justificationCode:   stlJustificationCodeUnchangedPresentation,
+				subtitleGroupNumber: first.subtitleGroupNumber,
+				subtitleNumber:      first.subtitleNumber,
+			}
+		}
+		t.text = chunk
+
+		// The last block of a subtitle is flagged with a 0xff extension block number
+		if j == len(chunks)-1 {
+			t.extensionBlockNumber = extensionBlockNumberLast
+		} else {
+			t.extensionBlockNumber = j
+		}
+		ts = append(ts, t)
+	}
 	return
+}
+
+// splitSTLText splits encoded STL text into chunks of at most 112 bytes. Split
+// boundaries always fall between characters: a diacritic code (0xc1-0xcf) and
+// the character it modifies are kept in the same chunk.
+func splitSTLText(text []byte) [][]byte {
+	var chunks [][]byte
+	var start, pos int
+	for pos < len(text) {
+		// A diacritic and its base character form a single unit
+		var size = 1
+		if isSTLDiacriticCode(text[pos]) && pos+1 < len(text) {
+			size = 2
+		}
+
+		// Move the unit to the next chunk if it does not fit in the current one
+		if pos+size-start > stlTextSize {
+			chunks = append(chunks, text[start:pos])
+			start = pos
+			continue
+		}
+		pos += size
+	}
+	return append(chunks, text[start:])
+}
+
+// isSTLDiacriticCode returns whether b is one of the STL diacritic codes
+func isSTLDiacriticCode(b byte) bool {
+	switch b {
+	case 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xca, 0xcb, 0xcd, 0xce, 0xcf:
+		return true
+	}
+	return false
 }
 
 func stlJustificationCodeFromStyle(sa *StyleAttributes) byte {
@@ -791,15 +1016,15 @@ func (t *ttiBlock) bytes(g *gsiBlock) (o []byte) {
 	o = append(o, byte(uint8(t.subtitleGroupNumber))) // Subtitle group number
 	var b = make([]byte, 2)
 	binary.LittleEndian.PutUint16(b, uint16(t.subtitleNumber))
-	o = append(o, b...)                                                                       // Subtitle number
-	o = append(o, byte(uint8(t.extensionBlockNumber)))                                        // Extension block number
-	o = append(o, t.cumulativeStatus)                                                         // Cumulative status
-	o = append(o, formatDurationSTLBytes(t.timecodeIn, g.framerate)...)                       // Timecode in
-	o = append(o, formatDurationSTLBytes(t.timecodeOut, g.framerate)...)                      // Timecode out
-	o = append(o, validateVerticalPosition(t.verticalPosition, g.displayStandardCode))        // Vertical position
-	o = append(o, t.justificationCode)                                                        // Justification code
-	o = append(o, t.commentFlag)                                                              // Comment flag
-	o = append(o, astikit.BytesPad(t.text, '\x8f', 112, astikit.PadRight, astikit.PadCut)...) // Text field
+	o = append(o, b...)                                                                               // Subtitle number
+	o = append(o, byte(uint8(t.extensionBlockNumber)))                                                // Extension block number
+	o = append(o, t.cumulativeStatus)                                                                 // Cumulative status
+	o = append(o, formatDurationSTLBytes(t.timecodeIn, g.framerate)...)                               // Timecode in
+	o = append(o, formatDurationSTLBytes(t.timecodeOut, g.framerate)...)                              // Timecode out
+	o = append(o, validateVerticalPosition(t.verticalPosition, g.displayStandardCode))                // Vertical position
+	o = append(o, t.justificationCode)                                                                // Justification code
+	o = append(o, t.commentFlag)                                                                      // Comment flag
+	o = append(o, astikit.BytesPad(t.text, '\x8f', stlTextSize, astikit.PadRight, astikit.PadCut)...) // Text field
 	return
 }
 
@@ -972,19 +1197,41 @@ func (s Subtitles) WriteToSTL(o io.Writer) (err error) {
 		return
 	}
 
-	// Write GSI block
+	// Build the GSI block
 	var g = newGSIBlock(s)
+
+	// Build the tti blocks of every item first so the GSI block can carry the
+	// actual totals.
+	var blocks [][]*ttiBlock
+	var total int
+	for idx, item := range s.Items {
+		var ts []*ttiBlock
+		if ts, err = newTTIBlocks(item, idx+1, g.displayStandardCode); err != nil {
+			err = fmt.Errorf("astisub: building tti blocks of subtitle #%d failed: %w", idx+1, err)
+			return
+		}
+		blocks = append(blocks, ts)
+		total += len(ts)
+	}
+	if total > 99999 {
+		err = fmt.Errorf("%w: %d blocks, the maximum is %d", ErrSTLTooManyTTIBlocks, total, 99999)
+		return
+	}
+	g.totalNumberOfTTIBlocks = total
+
+	// Write GSI block
 	if _, err = o.Write(g.bytes()); err != nil {
 		err = fmt.Errorf("astisub: writing gsi block failed: %w", err)
 		return
 	}
 
-	// Loop through items
-	for idx, item := range s.Items {
-		// Write tti block
-		if _, err = o.Write(newTTIBlock(item, idx+1, g.displayStandardCode).bytes(g)); err != nil {
-			err = fmt.Errorf("astisub: writing tti block #%d failed: %w", idx+1, err)
-			return
+	// Write tti blocks
+	for idx, ts := range blocks {
+		for _, t := range ts {
+			if _, err = o.Write(t.bytes(g)); err != nil {
+				err = fmt.Errorf("astisub: writing tti block #%d of subtitle #%d failed: %w", t.extensionBlockNumber, idx+1, err)
+				return
+			}
 		}
 	}
 	return
