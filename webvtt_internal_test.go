@@ -2,6 +2,7 @@ package astisub
 
 import (
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -186,4 +187,172 @@ func TestLineWebVTTBytes(t *testing.T) {
 			Text: " 3",
 		},
 	}}.webVTTBytes()))
+}
+
+func TestWebVTTAdjacentColoredSegments(t *testing.T) {
+	// Adjacent <c.red> and <c.blue> segments must not be merged: the first
+	// segment is closed and the second one opened with its own classes.
+	require.Equal(t, "<c.red>Red</c><c.blue>Blue</c>\n", string(Line{Items: []LineItem{
+		{
+			InlineStyle: &StyleAttributes{WebVTTTags: []WebVTTTag{
+				{Name: "c", Classes: []string{"red"}},
+			}},
+			Text: "Red",
+		},
+		{
+			InlineStyle: &StyleAttributes{WebVTTTags: []WebVTTTag{
+				{Name: "c", Classes: []string{"blue"}},
+			}},
+			Text: "Blue",
+		},
+	}}.webVTTBytes()))
+}
+
+func TestWebVTTSharedOuterTagContinuity(t *testing.T) {
+	// Two adjacent colored segments under the same bold outer tag: <b> stays
+	// open across both segments, only the inner color tag is switched.
+	require.Equal(t, "<b><c.red>red</c><c.blue>blue</c></b>\n", string(Line{Items: []LineItem{
+		{
+			InlineStyle: &StyleAttributes{WebVTTTags: []WebVTTTag{
+				{Name: "b"},
+				{Name: "c", Classes: []string{"red"}},
+			}},
+			Text: "red",
+		},
+		{
+			InlineStyle: &StyleAttributes{WebVTTTags: []WebVTTTag{
+				{Name: "b"},
+				{Name: "c", Classes: []string{"blue"}},
+			}},
+			Text: "blue",
+		},
+	}}.webVTTBytes()))
+}
+
+func TestWebVTTTagStackAnnotationChange(t *testing.T) {
+	// Same tag name but a different annotation must close/reopen the segment.
+	require.Equal(t, "<lang en>one</lang><lang fr>two</lang>\n", string(Line{Items: []LineItem{
+		{
+			InlineStyle: &StyleAttributes{WebVTTTags: []WebVTTTag{
+				{Name: "lang", Annotation: "en"},
+			}},
+			Text: "one",
+		},
+		{
+			InlineStyle: &StyleAttributes{WebVTTTags: []WebVTTTag{
+				{Name: "lang", Annotation: "fr"},
+			}},
+			Text: "two",
+		},
+	}}.webVTTBytes()))
+}
+
+func TestWebVTTEndTagBalanceWithEmptyAndBrokenSegments(t *testing.T) {
+	// An empty segment must not produce invalid closing tags or shift the
+	// nesting of the surrounding styled segments.
+	require.Equal(t, "<b><c.red>a</c></b><b><c.blue>c</c></b>\n", string(Line{Items: []LineItem{
+		{
+			InlineStyle: &StyleAttributes{WebVTTTags: []WebVTTTag{
+				{Name: "b"},
+				{Name: "c", Classes: []string{"red"}},
+			}},
+			Text: "a",
+		},
+		{
+			InlineStyle: &StyleAttributes{},
+			Text:        "",
+		},
+		{
+			InlineStyle: &StyleAttributes{WebVTTTags: []WebVTTTag{
+				{Name: "b"},
+				{Name: "c", Classes: []string{"blue"}},
+			}},
+			Text: "c",
+		},
+	}}.webVTTBytes()))
+
+	// A nil inline style (e.g. an item built without tags) must not panic and
+	// must simply emit the text on its own.
+	require.Equal(t, "plain\n", string(Line{Items: []LineItem{
+		{Text: "plain"},
+	}}.webVTTBytes()))
+
+	// Broken markup with unclosed tags must still parse and serialize without
+	// emitting unmatched closing tags: every emitted end tag closes a tag that
+	// was actually opened.
+	s := parseTextWebVTT(`<c.red><i>broken <c.blue>nested`, &StyleAttributes{})
+	var buf []byte
+	for idx := range s.Items {
+		var previous, next *LineItem
+		if idx > 0 {
+			previous = &s.Items[idx-1]
+		}
+		if idx < len(s.Items)-1 {
+			next = &s.Items[idx+1]
+		}
+		buf = append(buf, s.Items[idx].webVTTBytes(previous, next)...)
+	}
+	out := string(buf)
+	assert.Equal(t, "<c.red><i>broken <c.blue>nested</c></i></c>", out)
+	assert.Equal(t, strings.Count(out, "<"), strings.Count(out, ">"))
+	assert.Equal(t, strings.Count(out, "</"), countOpeningTags(out))
+}
+
+// countOpeningTags counts WebVTT start tags in s, i.e. '<' not followed by '/'
+// or a digit (inline timestamps such as <00:01:01.000> are not tags).
+func countOpeningTags(s string) int {
+	var n int
+	for {
+		idx := strings.Index(s, "<")
+		if idx < 0 {
+			return n
+		}
+		if idx+1 < len(s) && s[idx+1] != '/' && !(s[idx+1] >= '0' && s[idx+1] <= '9') {
+			n++
+		}
+		s = s[idx+1:]
+	}
+}
+
+func TestWebVTTCommonTagPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		a, b []WebVTTTag
+		want int
+	}{
+		{
+			name: "identical stacks",
+			a:    []WebVTTTag{{Name: "b"}, {Name: "c", Classes: []string{"red"}}},
+			b:    []WebVTTTag{{Name: "b"}, {Name: "c", Classes: []string{"red"}}},
+			want: 2,
+		},
+		{
+			name: "same outer tag, different classes",
+			a:    []WebVTTTag{{Name: "b"}, {Name: "c", Classes: []string{"red"}}},
+			b:    []WebVTTTag{{Name: "b"}, {Name: "c", Classes: []string{"blue"}}},
+			want: 1,
+		},
+		{
+			name: "different annotation",
+			a:    []WebVTTTag{{Name: "lang", Annotation: "en"}},
+			b:    []WebVTTTag{{Name: "lang", Annotation: "fr"}},
+			want: 0,
+		},
+		{
+			name: "different class count",
+			a:    []WebVTTTag{{Name: "c", Classes: []string{"yellow", "bg_blue"}}},
+			b:    []WebVTTTag{{Name: "c", Classes: []string{"yellow"}}},
+			want: 0,
+		},
+		{
+			name: "one empty stack",
+			a:    []WebVTTTag{{Name: "b"}},
+			b:    nil,
+			want: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, webVTTCommonTagPrefix(tc.a, tc.b))
+		})
+	}
 }

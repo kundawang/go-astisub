@@ -707,25 +707,69 @@ func (li LineItem) webVTTBytes(previous, next *LineItem) (c []byte) {
 		c = append(c, []byte("<c."+color+">")...)
 	}
 	if li.InlineStyle != nil {
-		for idx, tag := range li.InlineStyle.WebVTTTags {
-			if previous != nil && previous.InlineStyle != nil && len(previous.InlineStyle.WebVTTTags) > idx && tag.Name == previous.InlineStyle.WebVTTTags[idx].Name {
-				continue
-			}
-			c = append(c, []byte(tag.startTag())...)
+		// Compare the full tag stacks with the previous item: only the tags
+		// below the common prefix have to be (re)opened, identical outer tags
+		// stay open across adjacent items.
+		var prevTags []WebVTTTag
+		if previous != nil && previous.InlineStyle != nil {
+			prevTags = previous.InlineStyle.WebVTTTags
+		}
+		common := webVTTCommonTagPrefix(prevTags, li.InlineStyle.WebVTTTags)
+		for idx := common; idx < len(li.InlineStyle.WebVTTTags); idx++ {
+			c = append(c, []byte(li.InlineStyle.WebVTTTags[idx].startTag())...)
 		}
 	}
 	c = append(c, []byte(escapeHTML(li.Text))...)
 	if li.InlineStyle != nil {
-		for i := len(li.InlineStyle.WebVTTTags) - 1; i >= 0; i-- {
-			tag := li.InlineStyle.WebVTTTags[i]
-			if next != nil && next.InlineStyle != nil && len(next.InlineStyle.WebVTTTags) > i && tag.Name == next.InlineStyle.WebVTTTags[i].Name {
-				continue
-			}
-			c = append(c, []byte(tag.endTag())...)
+		// Only close tags that are not part of the common prefix with the next
+		// item, so identical outer tags remain continuous. The common prefix is
+		// computed from the complete tag stacks (name, classes and annotation),
+		// hence every emitted closing tag matches a tag that was actually opened.
+		var nextTags []WebVTTTag
+		if next != nil && next.InlineStyle != nil {
+			nextTags = next.InlineStyle.WebVTTTags
+		}
+		common := webVTTCommonTagPrefix(li.InlineStyle.WebVTTTags, nextTags)
+		for i := len(li.InlineStyle.WebVTTTags) - 1; i >= common; i-- {
+			c = append(c, []byte(li.InlineStyle.WebVTTTags[i].endTag())...)
 		}
 	}
 	if color != "" {
 		c = append(c, []byte("</c>")...)
 	}
 	return
+}
+
+// webVTTTagEqual reports whether two WebVTT tags are identical, i.e. they share
+// the same name, class list and annotation.
+func webVTTTagEqual(a, b WebVTTTag) bool {
+	if a.Name != b.Name || a.Annotation != b.Annotation {
+		return false
+	}
+	if len(a.Classes) != len(b.Classes) {
+		return false
+	}
+	for i := range a.Classes {
+		if a.Classes[i] != b.Classes[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// webVTTCommonTagPrefix returns the length of the common prefix of two WebVTT
+// tag stacks, comparing each tag in full (name, classes and annotation). Tags
+// within the prefix can stay open when switching from one stack to the other,
+// while the remaining tags must be closed/reopened in stack order.
+func webVTTCommonTagPrefix(a, b []WebVTTTag) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		if !webVTTTagEqual(a[i], b[i]) {
+			return i
+		}
+	}
+	return n
 }

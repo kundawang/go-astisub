@@ -242,6 +242,109 @@ Do no fall to the next item
 `, b.String())
 }
 
+func TestWebVTTAdjacentSegmentStylesRoundTrip(t *testing.T) {
+	// Fixed sample: two adjacent colored segments and colored segments sharing
+	// a bold outer tag. The classes of each segment must survive the
+	// write/read cycle instead of being merged into a single segment.
+	testData := `WEBVTT
+
+00:01:00.000 --> 00:02:00.000
+<c.red>Red</c><c.blue>Blue</c>
+
+00:02:00.000 --> 00:03:00.000
+<b><c.red>Red bold</c></b> plain <b><c.blue>Blue bold</c></b>
+`
+	s, err := astisub.ReadFromWebVTT(strings.NewReader(testData))
+	require.NoError(t, err)
+	require.Len(t, s.Items, 2)
+
+	// Check the parsed tag stacks before writing
+	firstLine := s.Items[0].Lines[0]
+	require.Len(t, firstLine.Items, 2)
+	assert.Equal(t, "Red", firstLine.Items[0].Text)
+	require.NotNil(t, firstLine.Items[0].InlineStyle)
+	assert.Equal(t, []string{"red"}, firstLine.Items[0].InlineStyle.WebVTTTags[0].Classes)
+	assert.Equal(t, "Blue", firstLine.Items[1].Text)
+	require.NotNil(t, firstLine.Items[1].InlineStyle)
+	assert.Equal(t, []string{"blue"}, firstLine.Items[1].InlineStyle.WebVTTTags[0].Classes)
+
+	secondLine := s.Items[1].Lines[0]
+	require.Len(t, secondLine.Items, 3)
+	require.NotNil(t, secondLine.Items[0].InlineStyle)
+	require.Len(t, secondLine.Items[0].InlineStyle.WebVTTTags, 2)
+	assert.Equal(t, "b", secondLine.Items[0].InlineStyle.WebVTTTags[0].Name)
+	assert.Equal(t, "c", secondLine.Items[0].InlineStyle.WebVTTTags[1].Name)
+	assert.Equal(t, []string{"red"}, secondLine.Items[0].InlineStyle.WebVTTTags[1].Classes)
+	require.NotNil(t, secondLine.Items[2].InlineStyle)
+	assert.Equal(t, []string{"blue"}, secondLine.Items[2].InlineStyle.WebVTTTags[1].Classes)
+
+	// Write and check the exact serialization: red and blue segments are
+	// distinct, and the bold outer tag stays open around both bold segments.
+	b := &bytes.Buffer{}
+	require.NoError(t, s.WriteToWebVTT(b))
+	assert.Equal(t, `WEBVTT
+
+1
+00:01:00.000 --> 00:02:00.000
+<c.red>Red</c><c.blue>Blue</c>
+
+2
+00:02:00.000 --> 00:03:00.000
+<b><c.red>Red bold</c></b> plain <b><c.blue>Blue bold</c></b>
+`, b.String())
+
+	// Read the output back and verify every text keeps its class names
+	r, err := astisub.ReadFromWebVTT(bytes.NewReader(b.Bytes()))
+	require.NoError(t, err)
+	require.Len(t, r.Items, 2)
+
+	type expectedItem struct {
+		text    string
+		tagName string
+		classes []string
+	}
+	expected := [][]expectedItem{
+		{
+			{text: "Red", tagName: "c", classes: []string{"red"}},
+			{text: "Blue", tagName: "c", classes: []string{"blue"}},
+		},
+		{
+			{text: "Red bold", tagName: "c", classes: []string{"red"}},
+			{text: " plain "},
+			{text: "Blue bold", tagName: "c", classes: []string{"blue"}},
+		},
+	}
+	for i, want := range expected {
+		got := r.Items[i].Lines[0].Items
+		require.Len(t, got, len(want), "item %d", i+1)
+		for j, w := range want {
+			assert.Equal(t, w.text, got[j].Text, "item %d segment %d", i+1, j)
+			if w.tagName == "" {
+				assert.True(t, got[j].InlineStyle == nil || len(got[j].InlineStyle.WebVTTTags) == 0)
+				continue
+			}
+			require.NotNil(t, got[j].InlineStyle, "item %d segment %d", i+1, j)
+			var colorTag *astisub.WebVTTTag
+			for k := range got[j].InlineStyle.WebVTTTags {
+				if got[j].InlineStyle.WebVTTTags[k].Name == w.tagName {
+					tag := got[j].InlineStyle.WebVTTTags[k]
+					colorTag = &tag
+				}
+			}
+			require.NotNil(t, colorTag, "item %d segment %d missing %s tag", i+1, j, w.tagName)
+			assert.Equal(t, w.classes, colorTag.Classes, "item %d segment %d", i+1, j)
+		}
+	}
+
+	// The shared bold outer tag must be present on both bold segments
+	for _, j := range []int{0, 2} {
+		require.NotNil(t, r.Items[1].Lines[0].Items[j].InlineStyle)
+		tags := r.Items[1].Lines[0].Items[j].InlineStyle.WebVTTTags
+		require.NotEmpty(t, tags)
+		assert.Equal(t, "b", tags[0].Name)
+	}
+}
+
 func TestWebVTTParseDuration(t *testing.T) {
 	testData := `WEBVTT
 	1
