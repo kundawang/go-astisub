@@ -806,6 +806,10 @@ func (l Line) String() string {
 
 // LineItem represents a formatted line item
 type LineItem struct {
+	// Drawing is set when the item is an ASS vector drawing instead of text. In
+	// that case Text is empty and InlineStyle.SSAEffect holds the override block
+	// that enabled drawing mode, e.g. {\p1}.
+	Drawing     *SSADrawing
 	InlineStyle *StyleAttributes
 	StartAt     time.Duration
 	Style       *Style

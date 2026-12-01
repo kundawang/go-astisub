@@ -890,7 +890,7 @@ type ssaEvent struct {
 }
 
 // newSSAEventFromItem returns an SSA Event based on an input item
-func newSSAEventFromItem(i Item) (e *ssaEvent) {
+func newSSAEventFromItem(i Item) (e *ssaEvent, err error) {
 	// Init
 	e = &ssaEvent{
 		category: ssaEventCategoryDialogue,
@@ -915,23 +915,58 @@ func newSSAEventFromItem(i Item) (e *ssaEvent) {
 
 	// Text
 	var lines []string
+	var writtenDrawings []*SSADrawing
 	for _, l := range i.Lines {
 		var items []string
 		for _, item := range l.Items {
 			var s string
-			if item.InlineStyle != nil && len(item.InlineStyle.SSAEffect) > 0 {
-				s += item.InlineStyle.SSAEffect
+			var effect string
+			if item.InlineStyle != nil {
+				effect = item.InlineStyle.SSAEffect
 			}
-			s += item.Text
+			switch {
+			case item.Drawing == nil:
+				s = effect + item.Text
+			case ssaDrawingContains(writtenDrawings, item.Drawing):
+				// A drawing continued across a line break is carried by several
+				// items but is a single path: the first one already wrote it
+				s = effect
+			default:
+				// A drawing is written as the override block enabling drawing
+				// mode followed by its commands. The block is rebuilt with the
+				// drawing's scale so that an edited scale is written back.
+				if err = item.Drawing.Validate(); err != nil {
+					err = fmt.Errorf("astisub: writing ssa drawing failed: %w", err)
+					return
+				}
+				if effect, err = ssaEffectWithDrawingScale(effect, item.Drawing.Scale); err != nil {
+					err = fmt.Errorf("astisub: writing ssa drawing failed: %w", err)
+					return
+				}
+				s = effect + item.Drawing.String()
+				writtenDrawings = append(writtenDrawings, item.Drawing)
+			}
 			items = append(items, s)
 		}
 		if len(l.VoiceName) > 0 {
 			e.name = l.VoiceName
 		}
-		lines = append(lines, strings.Join(items, " "))
+		// Items carry their own spaces, so no separator is added: inserting one
+		// would alter the text and move a drawing away from its \p block.
+		lines = append(lines, strings.Join(items, ""))
 	}
 	e.text = strings.Join(lines, "\\n")
 	return
+}
+
+// ssaDrawingContains reports whether a drawing pointer is in the list
+func ssaDrawingContains(ds []*SSADrawing, d *SSADrawing) bool {
+	for _, v := range ds {
+		if v == d {
+			return true
+		}
+	}
+	return false
 }
 
 // newSSAEventFromString returns an SSA event based on an input string and a format
@@ -1059,6 +1094,10 @@ func (e *ssaEvent) item(styles map[string]*Style) (i *Item, err error) {
 	// \N and \n are both valid new line characters in SSA
 	text := strings.ReplaceAll(e.text, "\\N", "\\n")
 
+	// Drawing mode is not reset by a line break, it follows the event text from
+	// line to line until a \p0 tag restores normal text
+	var drawing ssaDrawingState
+
 	// Loop through lines
 	for _, s := range strings.Split(text, "\\n") {
 		// Init
@@ -1068,29 +1107,70 @@ func (e *ssaEvent) item(styles map[string]*Style) (i *Item, err error) {
 		// Extract effects
 		var matches = ssaRegexpEffect.FindAllStringIndex(s, -1)
 		if len(matches) > 0 {
-			// Loop through matches
-			var lineItem *LineItem
+			// Each override block owns the text that follows it, up to the next
+			// block, so that the tags and their text keep their order. Drawing
+			// content is parsed with the state set by all the blocks before it,
+			// drawing mode following the event across blocks and lines.
+			var previousEffect string
 			var previousEffectEndOffset int
 			for _, idxs := range matches {
-				if lineItem != nil {
-					lineItem.Text = s[previousEffectEndOffset:idxs[0]]
-					l.Items = append(l.Items, *lineItem)
-				} else if idxs[0] > 0 {
-					l.Items = append(l.Items, LineItem{Text: s[previousEffectEndOffset:idxs[0]]})
+				text := s[previousEffectEndOffset:idxs[0]]
+				if previousEffect != "" || len(text) > 0 {
+					if err = ssaAppendLineItem(&l, &drawing, previousEffect, text); err != nil {
+						return
+					}
+				}
+				previousEffect = s[idxs[0]:idxs[1]]
+				if err = drawing.applyBlock(previousEffect); err != nil {
+					return
 				}
 				previousEffectEndOffset = idxs[1]
-				lineItem = &LineItem{InlineStyle: &StyleAttributes{SSAEffect: s[idxs[0]:idxs[1]]}}
 			}
-			lineItem.Text = s[previousEffectEndOffset:]
-			l.Items = append(l.Items, *lineItem)
+			if err = ssaAppendLineItem(&l, &drawing, previousEffect, s[previousEffectEndOffset:]); err != nil {
+				return
+			}
 		} else {
-			l.Items = append(l.Items, LineItem{Text: s})
+			if err = ssaAppendLineItem(&l, &drawing, "", s); err != nil {
+				return
+			}
 		}
 
 		// Add line
 		i.Lines = append(i.Lines, l)
 	}
+
+	// A \p tag left without any drawing command is an invalid, empty path
+	if err = drawing.end(); err != nil {
+		return
+	}
 	return
+}
+
+// ssaAppendLineItem appends a line item made of an override block and the text
+// that follows it. When drawing mode is enabled, drawing content is stored as a
+// structured drawing instead of dialogue text, whichever block enabled it: the
+// drawing item keeps the block that set the scale it is parsed with.
+func ssaAppendLineItem(l *Line, drawing *ssaDrawingState, effect, text string) error {
+	// An empty text in front of the first block, or an empty text between two
+	// blocks that neither enables nor restores drawing mode, carries nothing
+	if effect == "" && text == "" {
+		return nil
+	}
+	li := LineItem{}
+	if effect != "" {
+		li.InlineStyle = &StyleAttributes{SSAEffect: effect}
+	}
+	if drawing.scale > 0 && strings.TrimSpace(text) != "" {
+		d, err := drawing.parse(text)
+		if err != nil {
+			return err
+		}
+		li.Drawing = d
+	} else {
+		li.Text = text
+	}
+	l.Items = append(l.Items, li)
+	return nil
 }
 
 // formatDurationSSA formats an .ssa duration
@@ -1239,7 +1319,11 @@ func (s Subtitles) WriteToSSA(o io.Writer) (err error) {
 		}
 		var events []*ssaEvent
 		for _, i := range s.Items {
-			events = append(events, newSSAEventFromItem(*i))
+			var e *ssaEvent
+			if e, err = newSSAEventFromItem(*i); err != nil {
+				return
+			}
+			events = append(events, e)
 		}
 		format = append(format, ssaEventFormatNameText)
 		b = append(b, []byte("Format: "+strings.Join(format, ", ")+"\n")...)
