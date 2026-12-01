@@ -122,6 +122,25 @@ const (
 	stlCumulativeStatusSubtitleNotPartOfACumulativeSet      = '\x00'
 )
 
+// STLCumulativeStatus is the EBU STL cumulative status (CS) of a subtitle.
+type STLCumulativeStatus byte
+
+// STL cumulative statuses
+const (
+	// STLCumulativeStatusNotPartOfSet means the subtitle is not part of a
+	// cumulative set.
+	STLCumulativeStatusNotPartOfSet STLCumulativeStatus = stlCumulativeStatusSubtitleNotPartOfACumulativeSet
+	// STLCumulativeStatusFirst means the subtitle is the first subtitle of a
+	// cumulative set.
+	STLCumulativeStatusFirst STLCumulativeStatus = stlCumulativeStatusFirstSubtitleOfACumulativeSet
+	// STLCumulativeStatusIntermediate means the subtitle is an intermediate
+	// subtitle of a cumulative set.
+	STLCumulativeStatusIntermediate STLCumulativeStatus = stlCumulativeStatusIntermediateSubtitleOfACumulativeSet
+	// STLCumulativeStatusLast means the subtitle is the last subtitle of a
+	// cumulative set.
+	STLCumulativeStatusLast STLCumulativeStatus = stlCumulativeStatusLastSubtitleOfACumulativeSet
+)
+
 // STL display standard code
 const (
 	stlDisplayStandardCodeOpenSubtitling = "0"
@@ -237,6 +256,7 @@ func ReadFromSTL(i io.Reader, opts STLOptions) (o *Subtitles, err error) {
 	}
 
 	// Parse Text and Timing Information (TTI) blocks.
+	var cumulative = newSTLCumulativeSetBuilder()
 	for {
 		// Read TTI block
 		if b, err = readNBytes(i, stlBlockSizeTTI); err != nil {
@@ -277,6 +297,12 @@ func ReadFromSTL(i io.Reader, opts STLOptions) (o *Subtitles, err error) {
 			StartAt:     t.timecodeIn - o.Metadata.STLTimecodeStartOfProgramme,
 		}
 
+		// Assign the cumulative status and set. A subtitle that is not part of a
+		// cumulative set keeps an empty set and a zero status, so ordinary
+		// subtitles are left untouched.
+		i.STLSubtitleGroupNumber = t.subtitleGroupNumber
+		i.STLCumulativeSet, i.STLCumulativeStatus = cumulative.add(t.subtitleGroupNumber, t.subtitleNumber, byte(t.cumulativeStatus))
+
 		// Loop through rows
 		for _, text := range bytes.Split(t.text, []byte{stlLineSeparator}) {
 			if g.displayStandardCode == stlDisplayStandardCodeOpenSubtitling {
@@ -294,6 +320,86 @@ func ReadFromSTL(i io.Reader, opts STLOptions) (o *Subtitles, err error) {
 
 	}
 	return
+}
+
+// stlCumulativeSetBuilder builds cumulative set identifiers while TTI blocks
+// are read.
+//
+// EBU Tech 3264 defines a cumulative set as a first subtitle, zero or more
+// intermediate subtitles and a last subtitle. The status byte alone does not
+// identify the set, so the builder opens a set on a first status and closes it
+// on a last status. Any malformed sequence is handled without joining unrelated
+// subtitles:
+//   - an intermediate or last subtitle without an open set (missing first)
+//     starts a new set at that subtitle;
+//   - a first subtitle while a set is open (missing or duplicated last) starts
+//     a new set, so the previous one is closed;
+//   - a subtitle with no cumulative status breaks the run, so a later
+//     intermediate or last subtitle starts a new set;
+//   - an open set only accepts subtitles with a greater subtitle number, so a
+//     subtitle that precedes the open set is never chained with it;
+//   - sets are tracked per subtitle group number, so subtitles from different
+//     groups are never chained even when their TTI blocks are interleaved.
+type stlCumulativeSetBuilder struct {
+	open map[int]stlCumulativeOpenSet
+	seq  int
+}
+
+type stlCumulativeOpenSet struct {
+	lastSubtitleNumber int
+	set                string
+}
+
+func newSTLCumulativeSetBuilder() *stlCumulativeSetBuilder {
+	return &stlCumulativeSetBuilder{open: make(map[int]stlCumulativeOpenSet)}
+}
+
+// add returns the cumulative set identifier and status of a subtitle.
+func (b *stlCumulativeSetBuilder) add(subtitleGroupNumber, subtitleNumber int, cs byte) (string, STLCumulativeStatus) {
+	var status = STLCumulativeStatus(cs)
+	if !isSTLCumulativeStatus(status) || status == STLCumulativeStatusNotPartOfSet {
+		// A subtitle that is not part of a cumulative set breaks the current
+		// run of its group.
+		delete(b.open, subtitleGroupNumber)
+		return "", status
+	}
+
+	var set string
+	switch status {
+	case STLCumulativeStatusFirst:
+		// A first subtitle always opens a new set, even when the previous one
+		// was not closed.
+		set = b.newSet(subtitleGroupNumber, subtitleNumber)
+	case STLCumulativeStatusIntermediate, STLCumulativeStatusLast:
+		// Use the open set of the group when this subtitle follows the subtitles
+		// read so far. Otherwise the first subtitle is missing or the set was
+		// closed, and a new set is opened. This keeps sets of the same subtitle
+		// group together even when subtitles of other groups are interleaved.
+		if v, ok := b.open[subtitleGroupNumber]; ok && subtitleNumber > v.lastSubtitleNumber {
+			set = v.set
+		} else {
+			set = b.newSet(subtitleGroupNumber, subtitleNumber)
+		}
+		if status == STLCumulativeStatusLast {
+			delete(b.open, subtitleGroupNumber)
+		} else {
+			b.open[subtitleGroupNumber] = stlCumulativeOpenSet{
+				lastSubtitleNumber: subtitleNumber,
+				set:                set,
+			}
+		}
+	}
+	return set, status
+}
+
+func (b *stlCumulativeSetBuilder) newSet(subtitleGroupNumber, subtitleNumber int) string {
+	b.seq++
+	var set = fmt.Sprintf("stl-%d-%d", subtitleGroupNumber, b.seq)
+	b.open[subtitleGroupNumber] = stlCumulativeOpenSet{
+		lastSubtitleNumber: subtitleNumber,
+		set:                set,
+	}
+	return set
 }
 
 // readNBytes reads n bytes
@@ -659,7 +765,7 @@ func formatDurationSTL(d time.Duration, framerate int) (o string) {
 // ttiBlock represents a TTI block
 type ttiBlock struct {
 	commentFlag          byte
-	cumulativeStatus     byte
+	cumulativeStatus     STLCumulativeStatus
 	extensionBlockNumber int
 	justificationCode    byte
 	subtitleGroupNumber  int
@@ -675,14 +781,21 @@ func newTTIBlock(i *Item, idx int, dsc string) (t *ttiBlock) {
 	// Init
 	t = &ttiBlock{
 		commentFlag:          stlCommentFlagTextContainsSubtitleData,
-		cumulativeStatus:     stlCumulativeStatusSubtitleNotPartOfACumulativeSet,
+		cumulativeStatus:     STLCumulativeStatusNotPartOfSet,
 		extensionBlockNumber: 255,
 		justificationCode:    stlJustificationCodeFromStyle(i.InlineStyle),
-		subtitleGroupNumber:  0,
+		subtitleGroupNumber:  i.STLSubtitleGroupNumber,
 		subtitleNumber:       idx,
 		timecodeIn:           i.StartAt,
 		timecodeOut:          i.EndAt,
 		verticalPosition:     stlVerticalPositionFromStyle(i.InlineStyle),
+	}
+
+	// Preserve the cumulative status of the item. An invalid status, or a
+	// status without a set identifier, is written as "not part of a set" so a
+	// corrupted value cannot produce a dangling cumulative status.
+	if isSTLItemCumulative(i) {
+		t.cumulativeStatus = i.STLCumulativeStatus
 	}
 
 	// Add text
@@ -774,7 +887,7 @@ func (li LineItem) STLString() string {
 func parseTTIBlock(p []byte, framerate int) *ttiBlock {
 	return &ttiBlock{
 		commentFlag:          p[15],
-		cumulativeStatus:     p[4],
+		cumulativeStatus:     STLCumulativeStatus(p[4]),
 		extensionBlockNumber: int(uint8(p[3])),
 		justificationCode:    p[14],
 		subtitleGroupNumber:  int(uint8(p[0])),
@@ -793,7 +906,7 @@ func (t *ttiBlock) bytes(g *gsiBlock) (o []byte) {
 	binary.LittleEndian.PutUint16(b, uint16(t.subtitleNumber))
 	o = append(o, b...)                                                                       // Subtitle number
 	o = append(o, byte(uint8(t.extensionBlockNumber)))                                        // Extension block number
-	o = append(o, t.cumulativeStatus)                                                         // Cumulative status
+	o = append(o, byte(t.cumulativeStatus))                                                   // Cumulative status
 	o = append(o, formatDurationSTLBytes(t.timecodeIn, g.framerate)...)                       // Timecode in
 	o = append(o, formatDurationSTLBytes(t.timecodeOut, g.framerate)...)                      // Timecode out
 	o = append(o, validateVerticalPosition(t.verticalPosition, g.displayStandardCode))        // Vertical position
@@ -979,15 +1092,99 @@ func (s Subtitles) WriteToSTL(o io.Writer) (err error) {
 		return
 	}
 
+	// Assign subtitle numbers and subtitle group numbers. Subtitles of a
+	// cumulative set are numbered consecutively so that the cumulative status
+	// codes keep their meaning, and every cumulative set gets its own subtitle
+	// group number so interleaved sets are not chained when read back. Ordinary
+	// subtitles keep the historical numbering and group 0.
+	var layout = newSTLTTILayout(s.Items)
+	g.totalNumberOfSubtitleGroups = layout.numberOfGroups
+
 	// Loop through items
 	for idx, item := range s.Items {
 		// Write tti block
-		if _, err = o.Write(newTTIBlock(item, idx+1, g.displayStandardCode).bytes(g)); err != nil {
+		var t = newTTIBlock(item, layout.subtitleNumber(idx), g.displayStandardCode)
+		t.subtitleGroupNumber = layout.subtitleGroupNumber(idx)
+		if _, err = o.Write(t.bytes(g)); err != nil {
 			err = fmt.Errorf("astisub: writing tti block #%d failed: %w", idx+1, err)
 			return
 		}
 	}
 	return
+}
+
+// stlTTILayout computes the subtitle number and subtitle group number of every
+// item when writing STL.
+type stlTTILayout struct {
+	// numbers[i] is the subtitle number of items[i].
+	numbers []int
+	// groups[i] is the subtitle group number of items[i].
+	groups []int
+	// numberOfGroups is the number of subtitle groups used by the layout.
+	numberOfGroups int
+}
+
+// newSTLTTILayout builds the subtitle numbering of the items.
+//
+// Subtitle numbers stay in ascending item order and start at 1, which preserves
+// the historical output for non cumulative subtitles. Every distinct cumulative
+// set gets its own subtitle group number, starting after the highest group
+// number already used by ordinary items, so that two cumulative sets interleaved
+// in the item list are not chained when read back and never collide with the
+// group of an ordinary item. Items read from a file keep their STL subtitle
+// group number; the others are written in subtitle group 0, as before.
+func newSTLTTILayout(items []*Item) *stlTTILayout {
+	l := &stlTTILayout{
+		numbers:        make([]int, len(items)),
+		groups:         make([]int, len(items)),
+		numberOfGroups: 1,
+	}
+
+	// First pass: subtitle numbers and the group numbers of ordinary items.
+	var maxOrdinaryGroup int
+	for idx, item := range items {
+		l.numbers[idx] = idx + 1
+		if item == nil {
+			continue
+		}
+		if !isSTLItemCumulative(item) {
+			l.groups[idx] = item.STLSubtitleGroupNumber
+			if item.STLSubtitleGroupNumber > maxOrdinaryGroup {
+				maxOrdinaryGroup = item.STLSubtitleGroupNumber
+			}
+		}
+	}
+
+	// Second pass: give every cumulative set a group number above the ordinary
+	// ones.
+	var groupNumbers = make(map[string]int)
+	for idx, item := range items {
+		if !isSTLItemCumulative(item) {
+			continue
+		}
+		group, ok := groupNumbers[item.STLCumulativeSet]
+		if !ok {
+			group = maxOrdinaryGroup + len(groupNumbers) + 1
+			groupNumbers[item.STLCumulativeSet] = group
+		}
+		l.groups[idx] = group
+	}
+
+	// Number of subtitle groups: one past the highest group number used.
+	for _, group := range l.groups {
+		if group+1 > l.numberOfGroups {
+			l.numberOfGroups = group + 1
+		}
+	}
+	return l
+}
+
+func (l *stlTTILayout) subtitleNumber(idx int) int {
+	return l.numbers[idx]
+}
+
+func (l *stlTTILayout) subtitleGroupNumber(idx int) int {
+	return l.groups[idx]
 }
 
 // TODO Remove below

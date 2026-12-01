@@ -130,6 +130,19 @@ type Item struct {
 	Region      *Region
 	StartAt     time.Duration
 	Style       *Style
+
+	// STLCumulativeStatus is the EBU STL cumulative status (CS) byte of the
+	// item: 0 when the item is not part of a cumulative set, 1 for the first
+	// subtitle of a set, 2 for an intermediate one and 3 for the last one.
+	// STLCumulativeSet identifies the cumulative set the item belongs to; it is
+	// empty for items that are not part of a cumulative set. See
+	// Subtitles.CumulativeSubtitlesAt for querying the text displayed at a
+	// given time.
+	// STLSubtitleGroupNumber is the EBU STL subtitle group number (SGN) the
+	// item belongs to. It is read from and written to the STL TTI block.
+	STLCumulativeSet       string
+	STLCumulativeStatus    STLCumulativeStatus
+	STLSubtitleGroupNumber int
 }
 
 // String implements the Stringer interface
@@ -873,6 +886,464 @@ func (s Subtitles) Duration() time.Duration {
 		return time.Duration(0)
 	}
 	return s.Items[len(s.Items)-1].EndAt
+}
+
+// CumulativeSubtitlesAt returns the cumulative subtitles that must be displayed
+// together at time at, grouped by EBU STL cumulative set and in the order the
+// subtitles were presented.
+//
+// A subtitle of a cumulative set adds its text to the text of the previous
+// subtitles of the same set instead of replacing it. For a time t, the group of
+// a set is made of every subtitle of the set whose [StartAt, EndAt) interval
+// contains t, in cumulative order. Subtitles of the same set whose separate
+// chains are both on screen (for instance two sets that reused the same
+// identifier) are returned as distinct groups and are never concatenated.
+//
+// Items whose STLCumulativeSet is empty are not cumulative and are ignored;
+// use Subtitles.Items, or slice the subtitles for that time, to get them.
+// Groups are sorted by the start time of their current subtitle, then by set,
+// so the result is deterministic.
+//
+// Malformed data is handled explicitly and never joins unrelated sets:
+//   - a set whose first subtitle is missing still yields a group starting at
+//     its first available subtitle;
+//   - a subtitle whose status is Last closes a chain, so a duplicated Last
+//     starts a new group instead of extending the previous one;
+//   - items with different STLCumulativeSet values, including sets from
+//     different STL subtitle group numbers, are never merged;
+//   - a subtitle whose EndAt is not consistent with the rest of the set is
+//     dropped from the group as soon as it has ended while the later subtitles
+//     remain displayed;
+//   - an invalid status is preserved but the item is returned as a group of its
+//     own rather than chained with unrelated subtitles.
+func (s Subtitles) CumulativeSubtitlesAt(at time.Duration) []CumulativeSubtitleGroup {
+	// Group cumulative items by set while keeping the source order
+	var orders []string
+	sets := make(map[string][]*Item)
+	for _, i := range s.Items {
+		if i == nil || i.STLCumulativeSet == "" {
+			continue
+		}
+		key := i.STLCumulativeSet
+		if _, ok := sets[key]; !ok {
+			orders = append(orders, key)
+		}
+		sets[key] = append(sets[key], i)
+	}
+
+	// Build the groups displayed at at
+	var groups []CumulativeSubtitleGroup
+	for _, key := range orders {
+		if g, ok := cumulativeSubtitleGroupAt(sets[key], key, at); ok {
+			groups = append(groups, g)
+		}
+	}
+
+	// Sort groups by the start time of their current subtitle, then by set name
+	// so the result is deterministic.
+	sort.SliceStable(groups, func(i, j int) bool {
+		if groups[i].StartAt == groups[j].StartAt {
+			return groups[i].Set < groups[j].Set
+		}
+		return groups[i].StartAt < groups[j].StartAt
+	})
+	return groups
+}
+
+// CumulativeSubtitleGroup is a set of cumulative subtitles displayed together
+// at a given time.
+type CumulativeSubtitleGroup struct {
+	// Set identifies the cumulative set.
+	Set string
+	// Items are the subtitles of the set displayed at the queried time, in
+	// cumulative order.
+	Items []*Item
+	// StartAt is the start time of the subtitle that started last among the
+	// subtitles of the group.
+	StartAt time.Duration
+	// EndAt is the earliest end time among the subtitles of the group, i.e. when
+	// the group stops being displayed exactly as returned.
+	EndAt time.Duration
+}
+
+// Lines returns the lines of every subtitle of the group, in cumulative order.
+func (g CumulativeSubtitleGroup) Lines() (ls []Line) {
+	for _, i := range g.Items {
+		ls = append(ls, i.Lines...)
+	}
+	return
+}
+
+// Text returns the text displayed by the group: the text of every subtitle of
+// the group, in cumulative order, separated by line breaks.
+func (g CumulativeSubtitleGroup) Text() string {
+	var ls []string
+	for _, l := range g.Lines() {
+		ls = append(ls, l.String())
+	}
+	return strings.Join(ls, "\n")
+}
+
+// String implements the Stringer interface.
+func (g CumulativeSubtitleGroup) String() string {
+	return g.Text()
+}
+
+// CumulativeSubtitleSet is the complete ordered content of a cumulative set:
+// its first subtitle, its intermediate subtitles and its last subtitle.
+type CumulativeSubtitleSet struct {
+	// ID identifies the set.
+	ID string
+	// Items are the subtitles of the set in cumulative order.
+	Items []*Item
+}
+
+// String implements the Stringer interface.
+func (s CumulativeSubtitleSet) String() string {
+	return s.ID
+}
+
+// CumulativeSubtitleSets returns every cumulative set of the subtitles, in the
+// order the sets first appear in Subtitles.Items and with their subtitles in
+// source order. Items that are not part of a cumulative set are ignored.
+func (s Subtitles) CumulativeSubtitleSets() (sets []CumulativeSubtitleSet) {
+	var idx = make(map[string]int)
+	for _, i := range s.Items {
+		if i == nil || i.STLCumulativeSet == "" {
+			continue
+		}
+		if v, ok := idx[i.STLCumulativeSet]; ok {
+			sets[v].Items = append(sets[v].Items, i)
+			continue
+		}
+		idx[i.STLCumulativeSet] = len(sets)
+		sets = append(sets, CumulativeSubtitleSet{
+			ID:    i.STLCumulativeSet,
+			Items: []*Item{i},
+		})
+	}
+	return
+}
+
+// CumulativeSubtitleIssue describes a malformed cumulative set structure.
+type CumulativeSubtitleIssue struct {
+	// Set is the identifier of the cumulative set concerned.
+	Set string
+	// Item is the subtitle the issue was detected on, if any.
+	Item *Item
+	// Message explains the issue.
+	Message string
+}
+
+// String implements the Stringer interface.
+func (i CumulativeSubtitleIssue) String() string {
+	return fmt.Sprintf("%s: %s", i.Set, i.Message)
+}
+
+// ValidateCumulativeSubtitles checks the structure of the cumulative sets of
+// the subtitles and returns one issue per problem found. It never modifies the
+// subtitles. The following are reported, in the order they appear in
+// Subtitles.Items:
+//   - an invalid cumulative status, which is never chained with other
+//     subtitles;
+//   - a first subtitle of a set after the set has already been closed by a last
+//     subtitle, i.e. a set that was split into several chains;
+//   - a set without a first subtitle;
+//   - a set without a last subtitle;
+//   - a set whose subtitles do not share the same end time, which makes some of
+//     them disappear before the others.
+func (s Subtitles) ValidateCumulativeSubtitles() (issues []CumulativeSubtitleIssue) {
+	for _, set := range s.CumulativeSubtitleSets() {
+		var (
+			hasFirst bool
+			closed   bool
+			seenLast bool
+			endAt    time.Duration
+			hasEnd   bool
+		)
+		for _, i := range set.Items {
+			// Invalid status
+			if !isSTLCumulativeStatus(i.STLCumulativeStatus) {
+				issues = append(issues, CumulativeSubtitleIssue{
+					Set:     set.ID,
+					Item:    i,
+					Message: "invalid cumulative status",
+				})
+				// An invalid status cannot be part of a chain.
+				if hasFirst {
+					closed = true
+				}
+				continue
+			}
+
+			// Status ordering
+			switch i.STLCumulativeStatus {
+			case STLCumulativeStatusFirst:
+				if closed || hasFirst {
+					issues = append(issues, CumulativeSubtitleIssue{
+						Set:     set.ID,
+						Item:    i,
+						Message: "first subtitle after the set was closed",
+					})
+				}
+				hasFirst = true
+				closed = false
+			case STLCumulativeStatusIntermediate:
+				if !hasFirst || closed {
+					issues = append(issues, CumulativeSubtitleIssue{
+						Set:     set.ID,
+						Item:    i,
+						Message: "intermediate subtitle outside of an open cumulative set",
+					})
+				}
+			case STLCumulativeStatusLast:
+				if !hasFirst || closed {
+					issues = append(issues, CumulativeSubtitleIssue{
+						Set:     set.ID,
+						Item:    i,
+						Message: "last subtitle outside of an open cumulative set",
+					})
+				}
+				seenLast = true
+				closed = true
+			}
+
+			// End time consistency
+			if !hasEnd {
+				endAt, hasEnd = i.EndAt, true
+			} else if i.EndAt != endAt {
+				issues = append(issues, CumulativeSubtitleIssue{
+					Set:     set.ID,
+					Item:    i,
+					Message: "end time differs from the other subtitles of the set",
+				})
+			}
+		}
+		if !hasFirst {
+			issues = append(issues, CumulativeSubtitleIssue{
+				Set:     set.ID,
+				Message: "missing first subtitle",
+			})
+		}
+		if hasFirst && !seenLast {
+			issues = append(issues, CumulativeSubtitleIssue{
+				Set:     set.ID,
+				Message: "missing last subtitle",
+			})
+		}
+	}
+	return
+}
+
+// AddCumulativeSubtitleSet appends items to the subtitles as a single
+// cumulative set, in the provided order: the first item becomes the first
+// subtitle of the set, the last item the last subtitle and the items in between
+// the intermediate subtitles. The item start and end times are left untouched.
+// It returns the identifier assigned to the new set.
+//
+// A set needs at least two subtitles to be cumulative. When fewer than two
+// items are provided, the items are appended as ordinary subtitles, the
+// returned identifier is empty and their cumulative fields are cleared.
+//
+// The subtitles can then be written to STL, where the assigned cumulative
+// statuses are emitted, and read back with ReadFromSTL.
+func (s *Subtitles) AddCumulativeSubtitleSet(items ...*Item) (set string) {
+	if len(items) < 2 {
+		for _, i := range items {
+			if i != nil {
+				i.STLCumulativeSet = ""
+				i.STLCumulativeStatus = STLCumulativeStatusNotPartOfSet
+			}
+			s.Items = append(s.Items, i)
+		}
+		return
+	}
+	set = fmt.Sprintf("cumulative-%d", s.nextCumulativeSetID())
+	assignSTLCumulativeStatuses(items, set)
+	s.Items = append(s.Items, items...)
+	return
+}
+
+// nextCumulativeSetID returns an identifier that does not collide with the
+// identifiers already used by the subtitles.
+func (s *Subtitles) nextCumulativeSetID() (n int) {
+	used := make(map[string]struct{})
+	for _, i := range s.Items {
+		if i != nil && i.STLCumulativeSet != "" {
+			used[i.STLCumulativeSet] = struct{}{}
+		}
+	}
+	for {
+		n++
+		if _, ok := used[fmt.Sprintf("cumulative-%d", n)]; !ok {
+			return
+		}
+	}
+}
+
+// assignSTLCumulativeStatuses sets the cumulative set and status of every item
+// of a set, in order.
+func assignSTLCumulativeStatuses(items []*Item, set string) {
+	for idx, i := range items {
+		if i == nil {
+			continue
+		}
+		i.STLCumulativeSet = set
+		switch {
+		case len(items) < 2:
+			// A single subtitle has no previous nor next subtitle to be
+			// cumulative with.
+			i.STLCumulativeStatus = STLCumulativeStatusNotPartOfSet
+			i.STLCumulativeSet = ""
+		case idx == 0:
+			i.STLCumulativeStatus = STLCumulativeStatusFirst
+		case idx == len(items)-1:
+			i.STLCumulativeStatus = STLCumulativeStatusLast
+		default:
+			i.STLCumulativeStatus = STLCumulativeStatusIntermediate
+		}
+	}
+}
+
+// cumulativeSubtitleGroupAt returns the cumulative group of a single set
+// displayed at at, if any.
+func cumulativeSubtitleGroupAt(items []*Item, set string, at time.Duration) (g CumulativeSubtitleGroup, ok bool) {
+	// Split the set into chains. A last subtitle closes a chain, so duplicated
+	// last subtitles or unrelated subtitles that reused the set start a new
+	// chain instead of being chained with the previous one.
+	var best *CumulativeSubtitleGroup
+	var bestStart time.Duration
+	for _, chain := range cumulativeSubtitleChains(items) {
+		// Keep the subtitles of the chain that are displayed at at. Subtitles
+		// whose end time is inconsistent with the rest of the set are simply no
+		// longer displayed once they have ended.
+		var active []*Item
+		var latest = -1
+		for idx, i := range chain {
+			if i.StartAt <= at && i.EndAt > at {
+				active = append(active, i)
+				latest = idx
+			}
+		}
+		if latest < 0 {
+			continue
+		}
+		// The displayed group is the set of texts displayed at at. Its
+		// composition started when the last of them started and changes at the
+		// earliest of their end times.
+		startAt, endAt := chain[latest].StartAt, chain[latest].EndAt
+		for _, i := range active {
+			if i.EndAt < endAt {
+				endAt = i.EndAt
+			}
+		}
+		// Only one chain of a set is displayed at a given time: the one whose
+		// current subtitle started last. When two chains start at the same time,
+		// the one holding more text wins.
+		if best != nil && (startAt < bestStart || (startAt == bestStart && len(active) <= len(best.Items))) {
+			continue
+		}
+		best = &CumulativeSubtitleGroup{
+			Set:     set,
+			Items:   active,
+			StartAt: startAt,
+			EndAt:   endAt,
+		}
+		bestStart = startAt
+	}
+	if best == nil {
+		return
+	}
+	return *best, true
+}
+
+// cumulativeSubtitleChains splits cumulative items into chains. Items are
+// expected in cumulative order. A first subtitle opens a chain, a last subtitle
+// closes it and intermediate subtitles extend it. An intermediate or last
+// subtitle without an open chain starts one, and an invalid status breaks the
+// current chain so it cannot be chained with unrelated subtitles.
+func cumulativeSubtitleChains(items []*Item) (chains [][]*Item) {
+	// Order by start time, then by cumulative status so a first subtitle never
+	// comes after the intermediate or last subtitle that depends on it when
+	// several subtitles share a start time.
+	sorted := make([]*Item, len(items))
+	copy(sorted, items)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].StartAt == sorted[j].StartAt {
+			return stlCumulativeStatusRank(sorted[i].STLCumulativeStatus) <
+				stlCumulativeStatusRank(sorted[j].STLCumulativeStatus)
+		}
+		return sorted[i].StartAt < sorted[j].StartAt
+	})
+
+	var chain []*Item
+	closeChain := func() {
+		if len(chain) > 0 {
+			chains = append(chains, chain)
+			chain = nil
+		}
+	}
+	for _, i := range sorted {
+		var cs = i.STLCumulativeStatus
+		if !isSTLCumulativeStatus(cs) {
+			// An untrusted status is exposed on its own.
+			closeChain()
+			chains = append(chains, []*Item{i})
+			continue
+		}
+		switch cs {
+		case STLCumulativeStatusNotPartOfSet:
+			// Not cumulative after all.
+			closeChain()
+			chains = append(chains, []*Item{i})
+		case STLCumulativeStatusFirst:
+			// A first subtitle always opens a new chain.
+			closeChain()
+			chain = append(chain, i)
+		case STLCumulativeStatusIntermediate:
+			chain = append(chain, i)
+		case STLCumulativeStatusLast:
+			chain = append(chain, i)
+			closeChain()
+		}
+	}
+	closeChain()
+	return
+}
+
+// stlCumulativeStatusRank orders the cumulative statuses inside a set.
+func stlCumulativeStatusRank(cs STLCumulativeStatus) int {
+	switch cs {
+	case STLCumulativeStatusFirst:
+		return 0
+	case STLCumulativeStatusIntermediate:
+		return 1
+	case STLCumulativeStatusLast:
+		return 2
+	default:
+		return 3
+	}
+}
+
+// isSTLCumulativeStatus returns whether cs is a valid EBU STL cumulative status
+// code.
+func isSTLCumulativeStatus(cs STLCumulativeStatus) bool {
+	switch cs {
+	case STLCumulativeStatusNotPartOfSet,
+		STLCumulativeStatusFirst,
+		STLCumulativeStatusIntermediate,
+		STLCumulativeStatusLast:
+		return true
+	default:
+		return false
+	}
+}
+
+// isSTLItemCumulative returns whether item carries a valid cumulative status
+// and a set identifier, i.e. whether it is a real member of a cumulative set.
+func isSTLItemCumulative(i *Item) bool {
+	return i != nil && i.STLCumulativeSet != "" && isSTLCumulativeStatus(i.STLCumulativeStatus) &&
+		i.STLCumulativeStatus != STLCumulativeStatusNotPartOfSet
 }
 
 // ForceDuration updates the subtitles duration.
